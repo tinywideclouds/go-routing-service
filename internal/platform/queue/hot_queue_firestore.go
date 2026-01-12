@@ -5,21 +5,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"cloud.google.com/go/firestore"
 	"github.com/tinywideclouds/go-routing-service/internal/queue"
 
-	// Platform packages
 	"github.com/tinywideclouds/go-platform/pkg/net/v1"
 	"github.com/tinywideclouds/go-platform/pkg/routing/v1"
 	"github.com/tinywideclouds/go-platform/pkg/secure/v1"
 )
-
-type storedHotMessage struct {
-	QueuedAt time.Time                `firestore:"queued_at"`
-	Envelope *secure.SecureEnvelopePb `firestore:"envelope"`
-}
 
 // FirestoreHotQueue implements queue.HotQueue with Priority Bands.
 type FirestoreHotQueue struct {
@@ -42,38 +35,32 @@ func NewFirestoreHotQueue(client *firestore.Client, mainCollection, pendingColle
 	}, nil
 }
 
-// Enqueue saves to either the High or Standard collection based on Priority.
-// It uses the provided messageID as the Document ID.
 func (s *FirestoreHotQueue) Enqueue(ctx context.Context, messageID string, envelope *secure.SecureEnvelope) error {
-	var collectionRef *firestore.CollectionRef
-	log := s.logger.With("user", envelope.RecipientID.String(), "msg_id", messageID)
-
 	if messageID == "" {
 		return fmt.Errorf("messageID cannot be empty")
 	}
 
+	log := s.logger.With("user", envelope.RecipientID.String(), "msg_id", messageID)
+	var collectionRef *firestore.CollectionRef
+
 	// 1. Determine Target Band
 	if envelope.Priority >= 5 {
 		collectionRef = s.highCollection(envelope.RecipientID)
-		log.Info("Enqueuing to HIGH priority collection")
+		log.Debug("Enqueuing to HIGH priority collection")
 	} else {
 		collectionRef = s.mainCollection(envelope.RecipientID)
 		log.Debug("Enqueuing to STANDARD priority collection")
 	}
 
-	pb := secure.ToProto(envelope)
-	if pb == nil {
-		return nil
+	// [CRITICAL] MAP: Domain -> Storage DTO
+	// This ensures we write snake_case fields defined in firestore_mapper.go
+	storedMsg, err := EnvelopeToFirestoreRecord(envelope)
+	if err != nil {
+		return fmt.Errorf("failed to map envelope: %w", err)
 	}
 
-	storedMsg := &storedHotMessage{
-		QueuedAt: time.Now().UTC(),
-		Envelope: pb,
-	}
-
-	// Use the deterministic messageID as the Document ID
 	docRef := collectionRef.Doc(messageID)
-	_, err := docRef.Set(ctx, storedMsg)
+	_, err = docRef.Set(ctx, storedMsg)
 	if err != nil {
 		log.Error("Failed to enqueue message", "err", err)
 		return err
@@ -81,7 +68,6 @@ func (s *FirestoreHotQueue) Enqueue(ctx context.Context, messageID string, envel
 	return nil
 }
 
-// RetrieveBatch queries High Priority first, then fills remainder from Standard.
 func (s *FirestoreHotQueue) RetrieveBatch(ctx context.Context, userURN urn.URN, limit int) ([]*routing.QueuedMessage, error) {
 	highCollectionRef := s.highCollection(userURN)
 	mainCollectionRef := s.mainCollection(userURN)
@@ -119,22 +105,28 @@ func (s *FirestoreHotQueue) RetrieveBatch(ctx context.Context, userURN urn.URN, 
 		queuedMessages = make([]*routing.QueuedMessage, 0, len(allDocs))
 
 		for _, doc := range allDocs {
-			var storedMsg storedHotMessage
+			var storedMsg storedMessage
+			// [CRITICAL] Read using Mapper Struct
 			if err := doc.DataTo(&storedMsg); err != nil {
+				log.Error("Failed to decode message", "id", doc.Ref.ID, "err", err)
 				continue
 			}
-			nativeEnv, err := secure.FromProto(storedMsg.Envelope)
+
+			// [CRITICAL] MAP: Storage DTO -> Domain
+			nativeEnv, err := EnvelopeFromFirestoreRecord(storedMsg)
 			if err != nil {
+				log.Error("Failed to map storage record to envelope", "err", err, "id", doc.Ref.ID)
 				continue
 			}
 
 			queuedMessages = append(queuedMessages, &routing.QueuedMessage{
-				ID:       doc.Ref.ID, // This ID is preserved from Enqueue
+				ID:       doc.Ref.ID,
 				Envelope: nativeEnv,
 			})
 
 			// Move to Pending
 			pendingDocRef := pendingCollectionRef.Doc(doc.Ref.ID)
+			// Writes the SAME storedMsg (snake_case) to Pending
 			if err := tx.Create(pendingDocRef, storedMsg); err != nil {
 				return err
 			}
@@ -153,12 +145,11 @@ func (s *FirestoreHotQueue) RetrieveBatch(ctx context.Context, userURN urn.URN, 
 	return queuedMessages, nil
 }
 
-// Acknowledge deletes from Pending collection.
 func (s *FirestoreHotQueue) Acknowledge(ctx context.Context, userURN urn.URN, messageIDs []string) error {
+	// Acknowledge deletes from the Pending collection
 	return s.deleteDocsFromCollection(ctx, s.pendingCollection(userURN), messageIDs, s.logger)
 }
 
-// MigrateToCold moves High, Standard, and Pending to ColdQueue, preserving IDs.
 func (s *FirestoreHotQueue) MigrateToCold(ctx context.Context, userURN urn.URN, destination queue.ColdQueue) error {
 	log := s.logger.With("user", userURN.String())
 	log.Info("Starting hot-to-cold migration")
@@ -186,9 +177,7 @@ func (s *FirestoreHotQueue) mainCollection(urn urn.URN) *firestore.CollectionRef
 	return s.client.Collection(s.mainCollectionName).Doc(urn.String()).Collection("messages")
 }
 
-// Helper for High Priority Collection
 func (s *FirestoreHotQueue) highCollection(urn urn.URN) *firestore.CollectionRef {
-	// We append "_high" to the main collection name config to keep it grouped logically
 	return s.client.Collection(s.mainCollectionName + "_high").Doc(urn.String()).Collection("messages")
 }
 
@@ -213,7 +202,6 @@ func (s *FirestoreHotQueue) deleteDocsFromCollection(ctx context.Context, collec
 	return firstErr
 }
 
-// migrateCollection reads docs, enqueues them to cold storage using the EXISTING ID, and deletes them from hot.
 func (s *FirestoreHotQueue) migrateCollection(ctx context.Context, collectionRef *firestore.CollectionRef, destination queue.ColdQueue, log *slog.Logger) (int, error) {
 	query := collectionRef.OrderBy("queued_at", firestore.Asc)
 	docSnaps, err := query.Documents(ctx).GetAll()
@@ -225,15 +213,29 @@ func (s *FirestoreHotQueue) migrateCollection(ctx context.Context, collectionRef
 	var count int
 
 	for _, doc := range docSnaps {
-		var storedMsg storedHotMessage
-		doc.DataTo(&storedMsg)
-		nativeEnv, _ := secure.FromProto(storedMsg.Envelope)
+		var storedMsg storedMessage
+		// [CRITICAL] Read from Hot Queue using Mapper Struct (snake_case)
+		if err := doc.DataTo(&storedMsg); err != nil {
+			log.Error("Migration: Failed to decode message", "id", doc.Ref.ID, "err", err)
+			continue
+		}
+
+		// [CRITICAL] Convert to Domain Object
+		// If storedMsg has data, nativeEnv will have data.
+		nativeEnv, err := EnvelopeFromFirestoreRecord(storedMsg)
+		if err != nil {
+			log.Error("Migration: Failed to map storage record", "id", doc.Ref.ID, "err", err)
+			continue
+		}
 
 		docIDsToDelete = append(docIDsToDelete, doc.Ref.ID)
+
 		if !nativeEnv.IsEphemeral {
-			// Enqueue to Cold Queue using the EXISTING Doc ID.
+			// Enqueue to Cold Queue.
+			// Destination is responsible for mapping Domain -> Storage (snake_case)
 			if err := destination.Enqueue(ctx, doc.Ref.ID, nativeEnv); err != nil {
 				log.Error("Failed to migrate message to cold queue", "msg_id", doc.Ref.ID, "err", err)
+				// Important: We return error here so we DON'T delete the message from Hot Queue if migration fails.
 				return count, err
 			}
 			count++

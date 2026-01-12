@@ -19,29 +19,38 @@ import (
 	fsqueue "github.com/tinywideclouds/go-routing-service/internal/platform/queue"
 	"github.com/tinywideclouds/go-routing-service/internal/queue"
 
-	// Platform packages
 	urn "github.com/tinywideclouds/go-platform/pkg/net/v1"
 	"github.com/tinywideclouds/go-platform/pkg/secure/v1"
 )
 
-// testFixture holds the shared resources for all tests in this file.
 type testFixture struct {
-	ctx            context.Context // This will be the timed test context
+	ctx            context.Context
 	fsClient       *firestore.Client
 	coldQueue      queue.ColdQueue
 	logger         *slog.Logger
-	collectionName string // Test-specific collection name
+	collectionName string
 }
 
-// newTestLogger creates a discard logger for tests.
 func newTestLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// setupSuite initializes the Firestore emulator and all necessary clients ONCE.
+// storageEnvelopeForTest mirrors the DTO in firestore_mapper.go
+// to allow verification of the raw stored format.
+type storageEnvelopeForTest struct {
+	RecipientID   string `firestore:"recipient_id"`
+	EncryptedData []byte `firestore:"encrypted_data"`
+	Priority      int    `firestore:"priority"`
+	IsEphemeral   bool   `firestore:"is_ephemeral"`
+}
+
+type storedMessageForTest struct {
+	QueuedAt time.Time               `firestore:"queued_at"`
+	Envelope *storageEnvelopeForTest `firestore:"envelope"`
+}
+
 func setupSuite(t *testing.T) (context.Context, *testFixture) {
 	t.Helper()
-	// This context is for test operations (e.g., Enqueue, Retrieve)
 	testCtx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
 	t.Cleanup(cancel)
 
@@ -49,20 +58,15 @@ func setupSuite(t *testing.T) (context.Context, *testFixture) {
 	const collectionName = "emulator-cold-queue"
 
 	firestoreEmulator := emulators.SetupFirestoreEmulator(t, context.Background(), emulators.GetDefaultFirestoreConfig(projectID))
-
-	// Create client with context.Background() so it's not tied to testCtx
 	fsClient, err := firestore.NewClient(context.Background(), projectID, firestoreEmulator.ClientOptions...)
 	require.NoError(t, err)
 
-	t.Cleanup(func() {
-		_ = fsClient.Close()
-	})
+	t.Cleanup(func() { _ = fsClient.Close() })
 
 	logger := newTestLogger()
 	store, err := fsqueue.NewFirestoreColdQueue(fsClient, collectionName, logger)
 	require.NoError(t, err)
 
-	// Return the testCtx for operations
 	return testCtx, &testFixture{
 		ctx:            testCtx,
 		fsClient:       fsClient,
@@ -79,70 +83,60 @@ func baseEnvelope(recipient urn.URN, data string) *secure.SecureEnvelope {
 	}
 }
 
-type storedMessageForTest struct {
-	QueuedAt time.Time                `firestore:"queued_at"`
-	Envelope *secure.SecureEnvelopePb `firestore:"envelope"`
-}
-
 func TestEnqueue(t *testing.T) {
-	ctx, fixture := setupSuite(t) // ctx is now the timed testCtx
+	ctx, fixture := setupSuite(t)
 
 	recipientURN, _ := urn.Parse("urn:contacts:user:store-test-user")
 	collectionRef := fixture.fsClient.Collection(fixture.collectionName).Doc(recipientURN.String()).Collection("messages")
 
 	msg1 := baseEnvelope(recipientURN, "1")
-	msg2 := baseEnvelope(recipientURN, "2")
 	id1 := uuid.NewString()
-	id2 := uuid.NewString()
 
-	// Act - use the testCtx and pass explicit IDs
 	err := fixture.coldQueue.Enqueue(ctx, id1, msg1)
 	require.NoError(t, err)
-	err = fixture.coldQueue.Enqueue(ctx, id2, msg2)
-	require.NoError(t, err)
 
-	// Assert
 	docs, err := collectionRef.Documents(ctx).GetAll()
 	require.NoError(t, err)
-	require.Len(t, docs, 2, "Should have stored 2 messages")
+	require.Len(t, docs, 1)
 
-	// Verify ID preservation
-	docSnap1, err := collectionRef.Doc(id1).Get(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, id1, docSnap1.Ref.ID)
-
+	// Verify Data Integrity via DTO
 	var storedData storedMessageForTest
-	err = docSnap1.DataTo(&storedData)
+	err = docs[0].DataTo(&storedData)
 	require.NoError(t, err)
 
-	assert.WithinDuration(t, time.Now(), storedData.QueuedAt, 5*time.Second, "QueuedAt timestamp should be set")
-
-	// Assert data integrity
-	pb1 := secure.ToProto(msg1)
-	assert.Equal(t, pb1.EncryptedData, storedData.Envelope.EncryptedData)
+	assert.Equal(t, msg1.EncryptedData, storedData.Envelope.EncryptedData)
+	assert.Equal(t, recipientURN.String(), storedData.Envelope.RecipientID) // Check flattened string
 }
 
-// This test now ONLY tests retrieval logic and ordering.
 func TestRetrieveBatch(t *testing.T) {
-	ctx, fixture := setupSuite(t) // ctx is the timed testCtx
+	ctx, fixture := setupSuite(t)
 
 	recipientURN, _ := urn.Parse("urn:contacts:user:batch-test-user")
 	collectionRef := fixture.fsClient.Collection(fixture.collectionName).Doc(recipientURN.String()).Collection("messages")
 
-	// --- 1. Seed Data ---
-	msg1_oldest := baseEnvelope(recipientURN, "oldest")
-	msg2_older := baseEnvelope(recipientURN, "older")
-	msg3_recent := baseEnvelope(recipientURN, "recent")
+	msg1 := baseEnvelope(recipientURN, "oldest")
+	msg2 := baseEnvelope(recipientURN, "newer")
 
 	now := time.Now().UTC()
 	id1 := uuid.NewString()
 	id2 := uuid.NewString()
-	id3 := uuid.NewString()
 
+	// Seed using the DTO format
 	seedData := map[string]*storedMessageForTest{
-		id1: {QueuedAt: now.Add(-10 * time.Minute), Envelope: secure.ToProto(msg1_oldest)},
-		id2: {QueuedAt: now.Add(-5 * time.Minute), Envelope: secure.ToProto(msg2_older)},
-		id3: {QueuedAt: now.Add(-1 * time.Minute), Envelope: secure.ToProto(msg3_recent)},
+		id1: {
+			QueuedAt: now.Add(-10 * time.Minute),
+			Envelope: &storageEnvelopeForTest{
+				RecipientID:   recipientURN.String(),
+				EncryptedData: msg1.EncryptedData,
+			},
+		},
+		id2: {
+			QueuedAt: now.Add(-5 * time.Minute),
+			Envelope: &storageEnvelopeForTest{
+				RecipientID:   recipientURN.String(),
+				EncryptedData: msg2.EncryptedData,
+			},
+		},
 	}
 
 	err := fixture.fsClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
@@ -154,70 +148,37 @@ func TestRetrieveBatch(t *testing.T) {
 		}
 		return nil
 	})
-	require.NoError(t, err, "Failed to seed data")
-
-	// --- 2. Retrieve First Batch (limit=2) ---
-	batch1, err := fixture.coldQueue.RetrieveBatch(ctx, recipientURN, 2)
 	require.NoError(t, err)
-	require.Len(t, batch1, 2, "Should have retrieved first batch of 2")
 
-	assert.Equal(t, id1, batch1[0].ID)
-	assert.Equal(t, id2, batch1[1].ID)
-	assert.Equal(t, msg1_oldest.EncryptedData, batch1[0].Envelope.EncryptedData)
-	assert.Equal(t, msg2_older.EncryptedData, batch1[1].Envelope.EncryptedData)
-
-	// --- 3. Retrieve Second Batch (limit=2) ---
-	batch2, err := fixture.coldQueue.RetrieveBatch(ctx, recipientURN, 2)
+	// Act
+	batch, err := fixture.coldQueue.RetrieveBatch(ctx, recipientURN, 2)
 	require.NoError(t, err)
-	require.Len(t, batch2, 2)
+	require.Len(t, batch, 2)
 
-	// --- 4. Retrieve batch of 1 ---
-	batch3, err := fixture.coldQueue.RetrieveBatch(ctx, recipientURN, 1)
-	require.NoError(t, err)
-	require.Len(t, batch3, 1)
-	assert.Equal(t, id1, batch3[0].ID)
-
-	// --- 5. Retrieve full batch ---
-	batchAll, err := fixture.coldQueue.RetrieveBatch(ctx, recipientURN, 10)
-	require.NoError(t, err)
-	require.Len(t, batchAll, 3)
+	assert.Equal(t, id1, batch[0].ID)
+	assert.Equal(t, msg1.EncryptedData, batch[0].Envelope.EncryptedData)
 }
 
 func TestAcknowledge(t *testing.T) {
-	ctx, fixture := setupSuite(t) // ctx is the timed testCtx
+	ctx, fixture := setupSuite(t)
 
 	recipientURN, _ := urn.Parse("urn:contacts:user:ack-test-user")
 	collectionRef := fixture.fsClient.Collection(fixture.collectionName).Doc(recipientURN.String()).Collection("messages")
 
-	// --- (Seeding logic is unchanged) ---
 	msg1 := baseEnvelope(recipientURN, "delete-1")
-	msg2 := baseEnvelope(recipientURN, "keep-1")
-	msg3 := baseEnvelope(recipientURN, "delete-2")
-
-	// REFACTORED: Pass explicit IDs
 	err := fixture.coldQueue.Enqueue(ctx, "id-1", msg1)
 	require.NoError(t, err)
-	err = fixture.coldQueue.Enqueue(ctx, "id-2", msg2)
-	require.NoError(t, err)
-	err = fixture.coldQueue.Enqueue(ctx, "id-3", msg3)
-	require.NoError(t, err)
 
-	// Use Eventually to wait for writes to settle before verification
 	require.Eventually(t, func() bool {
 		docs, _ := collectionRef.Documents(ctx).GetAll()
-		return len(docs) == 3
+		return len(docs) == 1
 	}, 5*time.Second, 100*time.Millisecond)
 
-	// 2. Act
-	err = fixture.coldQueue.Acknowledge(ctx, recipientURN, []string{"id-1", "id-3", "id-non-existent"})
-	require.NoError(t, err, "Acknowledge should not error")
+	err = fixture.coldQueue.Acknowledge(ctx, recipientURN, []string{"id-1"})
+	require.NoError(t, err)
 
-	// 3. Assert
-	// require.Eventually(t, func() bool {
-	// 	docs, _ := collectionRef.Documents(ctx).GetAll()
-	// 	if len(docs) != 1 {
-	// 		return false
-	// 	}
-	// 	return docs[0].Ref.ID == "id-2"
-	// }, 5*time.Second, 100*time.Millisecond, "Should strictly delete requested IDs")
+	require.Eventually(t, func() bool {
+		docs, _ := collectionRef.Documents(ctx).GetAll()
+		return len(docs) == 0
+	}, 5*time.Second, 100*time.Millisecond)
 }

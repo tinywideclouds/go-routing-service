@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tinywideclouds/go-routing-service/internal/queue"
 	"github.com/tinywideclouds/go-routing-service/pkg/routing"
 
 	"github.com/tinywideclouds/go-microservice-base/pkg/middleware"
@@ -98,8 +99,8 @@ func (m *mockMessageQueue) RetrieveBatch(ctx context.Context, userURN urn.URN, l
 func (m *mockMessageQueue) Acknowledge(ctx context.Context, userURN urn.URN, messageIDs []string) error {
 	return m.Called(ctx, userURN, messageIDs).Error(0)
 }
-func (m *mockMessageQueue) MigrateHotToCold(ctx context.Context, userURN urn.URN) error {
-	return m.Called(ctx, userURN).Error(0)
+func (m *mockMessageQueue) MigrateHotToCold(ctx context.Context, userURN urn.URN, dest queue.ColdQueue) error {
+	return m.Called(ctx, userURN, dest).Error(0)
 }
 
 // ... Helpers ...
@@ -201,8 +202,7 @@ func TestConnectionManager_Connect_UsesHandle(t *testing.T) {
 	// Since Start() is NOT called, we don't mock pokeConsumer lifecycle here.
 	fx.presenceCache.On("AddSession", mock.Anything, fx.userURN, mock.AnythingOfType("string"), mock.AnythingOfType("routing.ConnectionInfo")).Return(nil).Once()
 
-	// FIX: Return 1 to simulate "other sessions exist".
-	// This prevents the connection manager from calling MigrateHotToCold (which we don't want to test/mock here).
+	// Return 1 to simulate "other sessions exist".
 	fx.presenceCache.On("RemoveSession", mock.Anything, mock.Anything, mock.Anything).Return(1, nil)
 
 	conn := fx.connectClient(t)
@@ -233,7 +233,7 @@ func TestConnectionManager_HandlePoke_RoutesToCorrectSession(t *testing.T) {
 	// Return 0 here to explicitly ALLOW migration (and verify it works with the expectation below)
 	fx.presenceCache.On("RemoveSession", mock.Anything, mock.Anything, mock.Anything).Return(0, nil)
 
-	fx.messageQueue.On("MigrateHotToCold", mock.Anything, mock.Anything).Return(nil)
+	fx.messageQueue.On("MigrateHotToCold", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 	wsClientConn := fx.connectClient(t)
 	defer wsClientConn.Close()
@@ -245,9 +245,9 @@ func TestConnectionManager_HandlePoke_RoutesToCorrectSession(t *testing.T) {
 	pokePayload := `{"type": "poke", "recipient": "` + fx.userURN.String() + `"}`
 
 	// FIX: Double-wrap the payload to match handlePoke's logic
-	// The Consumer unwraps Message -> MessageData.
-	// Then handlePoke unwraps MessageData.Payload -> Poke.
-	// So we must simulate a MessageData struct serialized as JSON in the main Payload.
+	// The Producer wraps JSON in MessageData.Payload
+	// The Consumer unwraps Message -> MessageData
+	// We simulate this "transport" layer wrapping here
 	wrapperData := messagepipeline.MessageData{
 		ID:      "poke-wrapper",
 		Payload: []byte(pokePayload),

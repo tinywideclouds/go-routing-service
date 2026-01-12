@@ -1,6 +1,6 @@
 /*
 File: internal/realtime/connectionmanager.go
-Description: Manages WebSocket connections with multi-device support and a Pub/Sub listener for real-time "Pokes".
+Description: Manages WebSocket connections with multi-device support, Heartbeat (Ping/Pong) for load balancer compatibility, and a thread-safe Pub/Sub listener.
 */
 package realtime
 
@@ -27,6 +27,46 @@ import (
 	urn "github.com/tinywideclouds/go-platform/pkg/net/v1"
 )
 
+const (
+	// Time allowed to write a message to the peer.
+	writeWait = 10 * time.Second
+
+	// Time allowed to read the next pong message from the peer.
+	pongWait = 60 * time.Second
+
+	// Send pings to peer with this period. Must be less than pongWait.
+	pingPeriod = 40 * time.Second
+)
+
+// SafeConnection wraps the websocket to allow concurrent writes (Heartbeat vs Poke).
+// gorilla/websocket supports concurrent Read and Write, but NOT concurrent Writes.
+type SafeConnection struct {
+	Conn *websocket.Conn
+	Mu   sync.Mutex
+}
+
+// WriteMessage locks the connection and writes a raw message.
+func (sc *SafeConnection) WriteMessage(messageType int, data []byte) error {
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	sc.Conn.SetWriteDeadline(time.Now().Add(writeWait))
+	return sc.Conn.WriteMessage(messageType, data)
+}
+
+// WriteControl locks the connection and writes a control message (Ping/Close).
+func (sc *SafeConnection) WriteControl(messageType int, data []byte, deadline time.Time) error {
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	return sc.Conn.WriteControl(messageType, data, deadline)
+}
+
+// Close locks and closes the connection.
+func (sc *SafeConnection) Close() error {
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	return sc.Conn.Close()
+}
+
 // ConnectionManager manages all active WebSocket connections and user presence.
 type ConnectionManager struct {
 	server        *http.Server
@@ -37,9 +77,9 @@ type ConnectionManager struct {
 	// Consumer for receiving "Poke" events from the Routing Processor
 	pokeConsumer messagepipeline.MessageConsumer
 
-	// Efficient Session Index: Map[UserURN] -> Map[SessionID] -> Connection
+	// Efficient Session Index: Map[UserURN] -> Map[SessionID] -> SafeConnection
 	sessionMu    sync.RWMutex
-	userSessions map[string]map[string]*websocket.Conn
+	userSessions map[string]map[string]*SafeConnection
 
 	logger     *slog.Logger
 	instanceID string
@@ -77,7 +117,7 @@ func NewConnectionManager(
 		presenceCache: presenceCache,
 		messageQueue:  messageQueue,
 		pokeConsumer:  pokeConsumer,
-		userSessions:  make(map[string]map[string]*websocket.Conn),
+		userSessions:  make(map[string]map[string]*SafeConnection),
 		logger:        cmLogger,
 		instanceID:    instanceID,
 		port:          port,
@@ -152,14 +192,19 @@ func (cm *ConnectionManager) processPokes(ctx context.Context) {
 
 // handlePoke processes a single message payload from Pub/Sub.
 func (cm *ConnectionManager) handlePoke(msg *messagepipeline.Message) {
-	var message messagepipeline.MessageData
-	if err := json.Unmarshal(msg.Payload, &message); err != nil {
-		cm.logger.Warn("Failed to unmarshalmessage", "err", err)
+	// --- FIX: Unwrap the Outer Envelope first ---
+	var messageData messagepipeline.MessageData
+	if err := json.Unmarshal(msg.Payload, &messageData); err != nil {
+		// Only log debug to avoid spam if we receive non-JSON junk
+		cm.logger.Debug("Failed to unmarshal outer message envelope", "err", err)
 		return
 	}
+
+	// --- FIX: Unwrap the Inner Poke Payload ---
 	var poke pokePayload
-	if err := json.Unmarshal(message.Payload, &poke); err != nil {
-		cm.logger.Warn("Failed to unmarshal poke payload", "err", err)
+	// We unmarshal `messageData.Payload` (which is []byte or json.RawMessage)
+	if err := json.Unmarshal(messageData.Payload, &poke); err != nil {
+		cm.logger.Debug("Failed to unmarshal inner poke payload", "err", err)
 		return
 	}
 
@@ -180,7 +225,7 @@ func (cm *ConnectionManager) handlePoke(msg *messagepipeline.Message) {
 	}
 
 	// Snapshot the connections to minimize lock time
-	activeConns := make([]*websocket.Conn, 0, len(sessions))
+	activeConns := make([]*SafeConnection, 0, len(sessions))
 	for _, conn := range sessions {
 		activeConns = append(activeConns, conn)
 	}
@@ -189,7 +234,7 @@ func (cm *ConnectionManager) handlePoke(msg *messagepipeline.Message) {
 	// 2. Broadcast the Empty Signal to all user devices connected to THIS instance
 	signal := []byte("{}")
 	for _, conn := range activeConns {
-		// Note: We ignore write errors here; strict connection management happens in the read loop.
+		// Use Thread-Safe write to prevent race with Heartbeat
 		if err := conn.WriteMessage(websocket.TextMessage, signal); err != nil {
 			cm.logger.Warn("Failed to send poke to socket", "err", err)
 		}
@@ -269,15 +314,39 @@ func (cm *ConnectionManager) connectHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	defer conn.Close()
+	// WRAP: Use SafeConnection for thread safety
+	safeConn := &SafeConnection{Conn: conn}
+	defer safeConn.Close()
 
 	// Register Session
-	cm.add(userURN, sessionID, conn)
+	cm.add(userURN, sessionID, safeConn)
 
 	// Defer Removal (Trigger migration only if last session)
 	defer cm.Remove(userURN, sessionID)
 
 	cm.logger.Info("User connected via WebSocket.", "user", userURN.String(), "session", sessionID)
+
+	// --- HEARTBEAT SETUP ---
+	conn.SetReadLimit(512)
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		conn.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+
+	// Start Heartbeat Ticker
+	// This goroutine runs alongside the Read Loop
+	go func() {
+		ticker := time.NewTicker(pingPeriod)
+		defer ticker.Stop()
+
+		for range ticker.C {
+			if err := safeConn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeWait)); err != nil {
+				return
+			}
+		}
+
+	}()
 
 	// Read Pump (Keeps connection alive)
 	for {
@@ -288,13 +357,13 @@ func (cm *ConnectionManager) connectHandler(w http.ResponseWriter, r *http.Reque
 }
 
 // add registers a connection in the 2-level map and the distributed cache.
-func (cm *ConnectionManager) add(userURN urn.URN, sessionID string, conn *websocket.Conn) {
+func (cm *ConnectionManager) add(userURN urn.URN, sessionID string, conn *SafeConnection) {
 	userKey := userURN.String()
 
 	// Add to Local Index
 	cm.sessionMu.Lock()
 	if cm.userSessions[userKey] == nil {
-		cm.userSessions[userKey] = make(map[string]*websocket.Conn)
+		cm.userSessions[userKey] = make(map[string]*SafeConnection)
 	}
 	cm.userSessions[userKey][sessionID] = conn
 	cm.sessionMu.Unlock()

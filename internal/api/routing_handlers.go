@@ -12,7 +12,7 @@ import (
 
 	"github.com/tinywideclouds/go-microservice-base/pkg/middleware"
 	"github.com/tinywideclouds/go-microservice-base/pkg/response"
-	"github.com/tinywideclouds/go-platform/pkg/net/v1"
+	urn "github.com/tinywideclouds/go-platform/pkg/net/v1"
 	routingTypes "github.com/tinywideclouds/go-platform/pkg/routing/v1"
 	"github.com/tinywideclouds/go-platform/pkg/secure/v1"
 	"github.com/tinywideclouds/go-routing-service/internal/queue"
@@ -59,6 +59,7 @@ func (a *API) SendHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	log := a.logger.With("user", userURN.String())
 
+	// The Facade Pattern in SecureEnvelope.UnmarshalJSON handles Proto-JSON -> Native conversion.
 	var envelope secure.SecureEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
 		log.Warn("Failed to decode secure envelope", "err", err)
@@ -86,7 +87,6 @@ func (a *API) GetMessageBatchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse 'limit' query parameter (Restored logic)
 	limit := defaultBatchLimit
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
 		if val, err := strconv.Atoi(limitStr); err == nil {
@@ -105,6 +105,9 @@ func (a *API) GetMessageBatchHandler(w http.ResponseWriter, r *http.Request) {
 	log := a.logger.With("user", userURN.String(), "limit", limit)
 
 	log.Debug("Retrieving message batch...")
+
+	// 1. Retrieve Native Go Structs (Domain Objects)
+	// queuedMessages is []*routingTypes.QueuedMessage (Native)
 	queuedMessages, err := a.queue.RetrieveBatch(r.Context(), userURN, limit)
 	if err != nil {
 		log.Error("Failed to retrieve message batch from queue", "err", err)
@@ -113,6 +116,12 @@ func (a *API) GetMessageBatchHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Debug("Successfully retrieved message batch", "count", len(queuedMessages))
+
+	// 2. Return Native Objects Directly
+	// routingTypes.QueuedMessageList contains []*routingTypes.QueuedMessage.
+	// Each QueuedMessage contains a *secure.SecureEnvelope.
+	// json.Marshal will call SecureEnvelope.MarshalJSON (The Facade).
+	// The Facade calls ToProto -> protojson.Marshal -> CamelCase JSON.
 	response.WriteJSON(w, http.StatusOK, &routingTypes.QueuedMessageList{Messages: queuedMessages})
 }
 
@@ -142,13 +151,9 @@ func (a *API) AcknowledgeMessagesHandler(w http.ResponseWriter, r *http.Request)
 
 	log := a.logger.With("user", userURN.String(), "count", len(ackBody.MessageIDs))
 
-	// Acknowledgment is done in the background
-	// wg.Add(1) MUST be called synchronously here to avoid race conditions in testing/shutdown
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-
-		// Detached context with timeout ensures the ack completes even if the request is cancelled
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 

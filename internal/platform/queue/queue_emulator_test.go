@@ -19,8 +19,6 @@ import (
 	"github.com/stretchr/testify/require"
 	fsqueue "github.com/tinywideclouds/go-routing-service/internal/platform/queue"
 	"github.com/tinywideclouds/go-routing-service/internal/queue"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	urn "github.com/tinywideclouds/go-platform/pkg/net/v1"
 	"github.com/tinywideclouds/go-platform/pkg/routing/v1"
@@ -83,18 +81,18 @@ func emulatorBaseEnvelope(recipient urn.URN, data string) *secure.SecureEnvelope
 	}
 }
 
-func emulatorDocExists(t *testing.T, ctx context.Context, docRef *firestore.DocumentRef) bool {
-	t.Helper()
-	_, err := docRef.Get(ctx)
-	if err == nil {
-		return true
-	}
-	if status.Code(err) == codes.NotFound {
-		return false
-	}
-	require.NoError(t, err, "docExists helper failed")
-	return false
-}
+// func emulatorDocExists(t *testing.T, ctx context.Context, docRef *firestore.DocumentRef) bool {
+// 	t.Helper()
+// 	_, err := docRef.Get(ctx)
+// 	if err == nil {
+// 		return true
+// 	}
+// 	if status.Code(err) == codes.NotFound {
+// 		return false
+// 	}
+// 	require.NoError(t, err, "docExists helper failed")
+// 	return false
+// }
 
 func TestEmulator_RedisRetrieveAndAck(t *testing.T) {
 	fixture := setupEmulatorSuite(t)

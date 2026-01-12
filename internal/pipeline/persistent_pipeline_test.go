@@ -65,10 +65,10 @@ func (m *mockPPushNotifier) PokeOnline(ctx context.Context, urn urn.URN) error {
 	return m.Called(ctx, urn).Error(0)
 }
 
-// FIX: Match the storage format used by FirestoreColdQueue (Protobuf)
+// FIX: Match the storage format used by FirestoreColdQueue (Native struct)
 type storedMessageForTest struct {
-	QueuedAt time.Time                `firestore:"queued_at"`
-	Envelope *secure.SecureEnvelopePb `firestore:"envelope"`
+	QueuedAt time.Time              `firestore:"queued_at"`
+	Envelope *secure.SecureEnvelope `firestore:"envelope"`
 }
 
 func TestPersistentPipeline_Integration(t *testing.T) {
@@ -169,11 +169,8 @@ func TestPersistentPipeline_Integration(t *testing.T) {
 	err = docs[0].DataTo(&storedData)
 	require.NoError(t, err)
 
-	// FIX: Convert the retrieved Proto back to Native for comparison
-	retrievedEnvelope, err := secure.FromProto(storedData.Envelope)
-	require.NoError(t, err)
-
-	assert.Equal(t, originalEnvelope.EncryptedData, retrievedEnvelope.EncryptedData)
+	// FIX: Data is now retrieved as Native struct, no FromProto needed
+	assert.Equal(t, originalEnvelope.EncryptedData, storedData.Envelope.EncryptedData)
 }
 
 func createPubsubResources(t *testing.T, ctx context.Context, client *pubsub.Client, projectID, topicID, subID string) {
