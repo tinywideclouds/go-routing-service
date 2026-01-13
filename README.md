@@ -41,15 +41,18 @@ Confirms receipt. The router immediately deletes the messages from the queue.
 
 ## 🔌 Configuration
 
-The service is configured via a 2-stage loader (YAML Base -> Env Overrides).
+The service uses a **2-Stage Loader**:
+1.  **Stage 0**: Embeds `config.yaml` for local/default values.
+2.  **Stage 1**: Overrides specific fields via Environment Variables.
 
-| Env Variable | Description |
-| :--- | :--- |
-| `GCP_PROJECT_ID` | Google Cloud Project ID. |
-| `IDENTITY_SERVICE_URL` | URL for OIDC/JWKS validation. |
-| `REDIS_ADDR` | Address of the Redis instance (Hot Queue/Presence). |
-| `API_PORT` | Port for the REST API (default `8080`). |
-| `WEBSOCKET_PORT` | Port for the WebSocket Service (default `8081`). |
+| Env Variable | Description | Default (Local) |
+| :--- | :--- | :--- |
+| `GCP_PROJECT_ID` | Google Cloud Project ID. | `gemini-power-test` |
+| `IDENTITY_SERVICE_URL` | URL for OIDC discovery. | `http://localhost:3000` |
+| `REDIS_ADDR` | Address of the Redis instance. | `localhost:6379` |
+| `API_PORT` | Port for the REST API. | `8082` |
+| `WEBSOCKET_PORT` | Port for the WebSocket server. | `8083` |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated list of allowed origins. | `http://localhost:3000,...` |         
 
 ## 🛠️ Development
 
@@ -57,7 +60,7 @@ The service is configured via a 2-stage loader (YAML Base -> Env Overrides).
 * Go 1.22+
 * Docker (for Redis/Firestore Emulators)
 
-### Running Tests
+### Running Tests   
 This service relies heavily on **Integration Tests** using `go-test/emulators`.
 
 ```bash

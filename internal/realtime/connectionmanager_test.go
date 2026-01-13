@@ -22,11 +22,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/tinywideclouds/go-routing-service/internal/queue"
 	"github.com/tinywideclouds/go-routing-service/pkg/routing"
 
 	"github.com/tinywideclouds/go-microservice-base/pkg/middleware"
-	"github.com/tinywideclouds/go-platform/pkg/net/v1"
+	urn "github.com/tinywideclouds/go-platform/pkg/net/v1"
 	routingv1 "github.com/tinywideclouds/go-platform/pkg/routing/v1"
 	"github.com/tinywideclouds/go-platform/pkg/secure/v1"
 )
@@ -99,8 +98,10 @@ func (m *mockMessageQueue) RetrieveBatch(ctx context.Context, userURN urn.URN, l
 func (m *mockMessageQueue) Acknowledge(ctx context.Context, userURN urn.URN, messageIDs []string) error {
 	return m.Called(ctx, userURN, messageIDs).Error(0)
 }
-func (m *mockMessageQueue) MigrateHotToCold(ctx context.Context, userURN urn.URN, dest queue.ColdQueue) error {
-	return m.Called(ctx, userURN, dest).Error(0)
+
+// REFACTOR: Removed 'dest' argument to match interface
+func (m *mockMessageQueue) MigrateHotToCold(ctx context.Context, userURN urn.URN) error {
+	return m.Called(ctx, userURN).Error(0)
 }
 
 // ... Helpers ...
@@ -233,7 +234,8 @@ func TestConnectionManager_HandlePoke_RoutesToCorrectSession(t *testing.T) {
 	// Return 0 here to explicitly ALLOW migration (and verify it works with the expectation below)
 	fx.presenceCache.On("RemoveSession", mock.Anything, mock.Anything, mock.Anything).Return(0, nil)
 
-	fx.messageQueue.On("MigrateHotToCold", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	// REFACTOR: Mock call updated to match signature (no destination arg)
+	fx.messageQueue.On("MigrateHotToCold", mock.Anything, fx.userURN).Return(nil)
 
 	wsClientConn := fx.connectClient(t)
 	defer wsClientConn.Close()
@@ -244,10 +246,6 @@ func TestConnectionManager_HandlePoke_RoutesToCorrectSession(t *testing.T) {
 
 	pokePayload := `{"type": "poke", "recipient": "` + fx.userURN.String() + `"}`
 
-	// FIX: Double-wrap the payload to match handlePoke's logic
-	// The Producer wraps JSON in MessageData.Payload
-	// The Consumer unwraps Message -> MessageData
-	// We simulate this "transport" layer wrapping here
 	wrapperData := messagepipeline.MessageData{
 		ID:      "poke-wrapper",
 		Payload: []byte(pokePayload),
@@ -257,7 +255,7 @@ func TestConnectionManager_HandlePoke_RoutesToCorrectSession(t *testing.T) {
 	msg := messagepipeline.Message{
 		MessageData: messagepipeline.MessageData{
 			ID:      "msg-1",
-			Payload: wrapperBytes, // The "Outer" Payload is the JSON of MessageData
+			Payload: wrapperBytes,
 		},
 		Ack: func() { ackWg.Done() },
 	}

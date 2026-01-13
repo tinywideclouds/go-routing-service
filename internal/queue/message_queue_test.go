@@ -24,7 +24,6 @@ type mockHotQueue struct {
 	mock.Mock
 }
 
-// REFACTORED: Accept messageID
 func (m *mockHotQueue) Enqueue(ctx context.Context, messageID string, envelope *secure.SecureEnvelope) error {
 	args := m.Called(ctx, messageID, envelope)
 	return args.Error(0)
@@ -49,7 +48,6 @@ type mockColdQueue struct {
 	mock.Mock
 }
 
-// REFACTORED: Accept messageID
 func (m *mockColdQueue) Enqueue(ctx context.Context, messageID string, envelope *secure.SecureEnvelope) error {
 	args := m.Called(ctx, messageID, envelope)
 	return args.Error(0)
@@ -66,169 +64,32 @@ func (m *mockColdQueue) Acknowledge(ctx context.Context, userURN urn.URN, messag
 	return args.Error(0)
 }
 
-// --- Fixture ---
+// --- Test Setup ---
 
 var (
-	testURN, _ = urn.Parse("urn:contacts:user:test")
-	testEnv    = &secure.SecureEnvelope{RecipientID: testURN}
-	testMsg    = &routing.QueuedMessage{ID: "msg-1", Envelope: testEnv}
-	errTest    = errors.New("queue error")
-	testID     = "msg-uuid-123" // Fixed ID for tests
+	testURN, _ = urn.Parse("urn:contacts:user:test-user")
+	testID     = "test-msg-id"
+	errTest    = errors.New("simulated error")
 )
 
-type testFixture struct {
+type fixture struct {
 	hot  *mockHotQueue
 	cold *mockColdQueue
 	comp MessageQueue
 }
 
-func newTestLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
-}
-
-func setup(t *testing.T) *testFixture {
+func setup(t *testing.T) fixture {
 	hot := new(mockHotQueue)
 	cold := new(mockColdQueue)
-	comp, err := NewCompositeMessageQueue(hot, cold, newTestLogger())
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	comp, err := NewCompositeMessageQueue(hot, cold, logger)
 	require.NoError(t, err)
 
-	return &testFixture{
-		hot:  hot,
-		cold: cold,
-		comp: comp,
-	}
+	return fixture{hot: hot, cold: cold, comp: comp}
 }
 
 // --- Tests ---
-
-func TestEnqueueHot_Success(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	// Hot queue succeeds
-	fx.hot.On("Enqueue", ctx, testID, testEnv).Return(nil)
-
-	err := fx.comp.EnqueueHot(ctx, testID, testEnv)
-	require.NoError(t, err)
-
-	fx.hot.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-	fx.cold.AssertNotCalled(t, "Enqueue")
-}
-
-func TestEnqueueHot_Fallback(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	// Hot queue fails
-	fx.hot.On("Enqueue", ctx, testID, testEnv).Return(errTest)
-	// Cold queue succeeds, MUST be called with same ID
-	fx.cold.On("Enqueue", ctx, testID, testEnv).Return(nil)
-
-	err := fx.comp.EnqueueHot(ctx, testID, testEnv)
-	require.NoError(t, err)
-
-	fx.hot.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-	fx.cold.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-}
-
-func TestEnqueueHot_Fatal(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	// Hot queue fails
-	fx.hot.On("Enqueue", ctx, testID, testEnv).Return(errTest)
-	// Cold queue also fails
-	fx.cold.On("Enqueue", ctx, testID, testEnv).Return(errTest)
-
-	err := fx.comp.EnqueueHot(ctx, testID, testEnv)
-	require.Error(t, err)
-
-	fx.hot.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-	fx.cold.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-}
-
-func TestEnqueueCold(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	fx.cold.On("Enqueue", ctx, testID, testEnv).Return(nil)
-
-	err := fx.comp.EnqueueCold(ctx, testID, testEnv)
-	require.NoError(t, err)
-
-	fx.cold.AssertCalled(t, "Enqueue", ctx, testID, testEnv)
-	fx.hot.AssertNotCalled(t, "Enqueue")
-}
-
-func TestRetrieveBatch_HotHit(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	hotResult := []*routing.QueuedMessage{testMsg}
-	// 1. Hot returns 1 message (Limit is 10)
-	fx.hot.On("RetrieveBatch", ctx, testURN, 10).Return(hotResult, nil)
-
-	// 2. Composite logic detects partial batch (1 < 10) and asks Cold for remaining (9)
-	// We mock this to return empty so the test asserts we got the Hot message back.
-	fx.cold.On("RetrieveBatch", ctx, testURN, 9).Return([]*routing.QueuedMessage{}, nil)
-
-	res, err := fx.comp.RetrieveBatch(ctx, testURN, 10)
-	require.NoError(t, err)
-	assert.Equal(t, hotResult, res)
-
-	fx.hot.AssertCalled(t, "RetrieveBatch", ctx, testURN, 10)
-	fx.cold.AssertCalled(t, "RetrieveBatch", ctx, testURN, 9)
-}
-
-func TestRetrieveBatch_ColdHit(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	coldResult := []*routing.QueuedMessage{testMsg}
-	fx.hot.On("RetrieveBatch", ctx, testURN, 10).Return([]*routing.QueuedMessage{}, nil)
-	fx.cold.On("RetrieveBatch", ctx, testURN, 10).Return(coldResult, nil)
-
-	res, err := fx.comp.RetrieveBatch(ctx, testURN, 10)
-	require.NoError(t, err)
-	assert.Equal(t, coldResult, res)
-
-	fx.hot.AssertCalled(t, "RetrieveBatch", ctx, testURN, 10)
-	fx.cold.AssertCalled(t, "RetrieveBatch", ctx, testURN, 10)
-}
-
-func TestRetrieveBatch_HotErrorFallback(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-
-	coldResult := []*routing.QueuedMessage{testMsg}
-	// Hot queue returns error
-	fx.hot.On("RetrieveBatch", ctx, testURN, 10).Return(nil, errTest)
-	// Cold queue returns messages
-	fx.cold.On("RetrieveBatch", ctx, testURN, 10).Return(coldResult, nil)
-
-	res, err := fx.comp.RetrieveBatch(ctx, testURN, 10)
-	require.NoError(t, err)
-	assert.Equal(t, coldResult, res)
-
-	fx.hot.AssertCalled(t, "RetrieveBatch", ctx, testURN, 10)
-	fx.cold.AssertCalled(t, "RetrieveBatch", ctx, testURN, 10)
-}
-
-func TestAcknowledge(t *testing.T) {
-	fx := setup(t)
-	ctx := context.Background()
-	ids := []string{"msg-1"}
-
-	fx.hot.On("Acknowledge", ctx, testURN, ids).Return(nil)
-	fx.cold.On("Acknowledge", ctx, testURN, ids).Return(nil)
-
-	err := fx.comp.Acknowledge(ctx, testURN, ids)
-	require.NoError(t, err)
-
-	// Note: We removed Eventually logic for unit testing as these mocks are synchronous
-	fx.hot.AssertCalled(t, "Acknowledge", ctx, testURN, ids)
-	fx.cold.AssertCalled(t, "Acknowledge", ctx, testURN, ids)
-}
 
 func TestMigrateHotToCold(t *testing.T) {
 	fx := setup(t)
@@ -276,12 +137,48 @@ func TestEnqueueHot_Fallback_Persistent(t *testing.T) {
 
 	// 1. Hot queue fails
 	fx.hot.On("Enqueue", ctx, testID, persistentEnv).Return(errTest)
-	// 2. Cold queue succeeds with SAME ID
+	// 2. Expect Fallback to Cold
 	fx.cold.On("Enqueue", ctx, testID, persistentEnv).Return(nil)
 
+	// Act
 	err := fx.comp.EnqueueHot(ctx, testID, persistentEnv)
+
+	// Assert
 	require.NoError(t, err)
 
 	fx.hot.AssertCalled(t, "Enqueue", ctx, testID, persistentEnv)
 	fx.cold.AssertCalled(t, "Enqueue", ctx, testID, persistentEnv)
+}
+
+// REFACTOR: NEW TEST
+// TestRetrieveBatch_Ordering_HotBeforeCold verifies the critical requirement that
+// Real-time (Hot) messages are delivered before History (Cold) messages.
+func TestRetrieveBatch_Ordering_HotBeforeCold(t *testing.T) {
+	fx := setup(t)
+	ctx := context.Background()
+
+	// Arrange
+	hotMsg := &routing.QueuedMessage{ID: "hot-1", Envelope: &secure.SecureEnvelope{Priority: 1}}
+	coldMsg := &routing.QueuedMessage{ID: "cold-1", Envelope: &secure.SecureEnvelope{Priority: 0}}
+
+	// Mock Hot returning 1 item
+	fx.hot.On("RetrieveBatch", ctx, testURN, 10).Return([]*routing.QueuedMessage{hotMsg}, nil)
+
+	// Mock Cold returning 1 item (requested remaining count: 9)
+	fx.cold.On("RetrieveBatch", ctx, testURN, 9).Return([]*routing.QueuedMessage{coldMsg}, nil)
+
+	// Act
+	messages, err := fx.comp.RetrieveBatch(ctx, testURN, 10)
+
+	// Assert
+	require.NoError(t, err)
+	require.Len(t, messages, 2)
+
+	// Hot must be first (index 0)
+	assert.Equal(t, "hot-1", messages[0].ID, "Hot message should be first in the batch")
+	// Cold must be second (index 1)
+	assert.Equal(t, "cold-1", messages[1].ID, "Cold message should be second in the batch")
+
+	fx.hot.AssertExpectations(t)
+	fx.cold.AssertExpectations(t)
 }

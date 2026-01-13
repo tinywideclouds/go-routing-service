@@ -34,11 +34,12 @@ import (
 	"github.com/tinywideclouds/go-platform/pkg/secure/v1"
 )
 
+// --- Mocks ---
+
 type mockHotQueue struct {
 	mock.Mock
 }
 
-// REFACTORED: Accept messageID
 func (m *mockHotQueue) Enqueue(ctx context.Context, messageID string, envelope *secure.SecureEnvelope) error {
 	return m.Called(ctx, messageID, envelope).Error(0)
 }
@@ -65,14 +66,23 @@ func (m *mockPPushNotifier) PokeOnline(ctx context.Context, urn urn.URN) error {
 	return m.Called(ctx, urn).Error(0)
 }
 
-// FIX: Match the storage format used by FirestoreColdQueue (Native struct)
+// REFACTORED: Validating the Production Data Structure
+// In production (firestore_mapper.go), the 'storageEnvelope' struct has no tags.
+// This means Firestore defaults to PascalCase field names (e.g. "RecipientID", "EncryptedData").
+// This test DTO mirrors that structure exactly to verify what is actually on disk.
+type storageEnvelopeForTest struct {
+	RecipientID   string `firestore:"RecipientID"`
+	EncryptedData []byte `firestore:"EncryptedData"`
+}
+
 type storedMessageForTest struct {
-	QueuedAt time.Time              `firestore:"queued_at"`
-	Envelope *secure.SecureEnvelope `firestore:"envelope"`
+	QueuedAt time.Time               `firestore:"queued_at"` // This has a tag in prod, so it's snake_case
+	Envelope *storageEnvelopeForTest `firestore:"envelope"`  // This has a tag in prod, so it's snake_case
 }
 
 func TestPersistentPipeline_Integration(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// 1. Hard Test Timeout
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
 	const projectID = "test-project-pipeline"
@@ -95,7 +105,6 @@ func TestPersistentPipeline_Integration(t *testing.T) {
 	require.NoError(t, err)
 
 	mockHot := new(mockHotQueue)
-	// REFACTORED: Mock expectations to accept ID (mock.Anything)
 	mockHot.On("Enqueue", mock.Anything, mock.Anything, mock.Anything).Return(fmt.Errorf("hot queue offline"))
 
 	messageQueue, err := queue.NewCompositeMessageQueue(mockHot, store, logger)
@@ -142,18 +151,21 @@ func TestPersistentPipeline_Integration(t *testing.T) {
 
 	ingestPublisher := psClient.Publisher(ingressTopicID)
 
+	// 6. Cleanup
 	t.Cleanup(func() { ingestPublisher.Stop() })
 	t.Cleanup(func() { _ = fsClient.Close() })
 	t.Cleanup(func() { _ = psClient.Close() })
 	pipelineCtx, pipelineCancel := context.WithCancel(ctx)
 	t.Cleanup(func() {
 		pipelineCancel()
-		_ = streamingService.Stop(context.Background())
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = streamingService.Stop(shutdownCtx)
 	})
 
 	// 7. Act
 	go func() { _ = streamingService.Start(pipelineCtx) }()
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(200 * time.Millisecond)
 
 	_, err = ingestPublisher.Publish(ctx, &pubsub.Message{Data: originalPayload}).Get(ctx)
 	require.NoError(t, err)
@@ -169,8 +181,10 @@ func TestPersistentPipeline_Integration(t *testing.T) {
 	err = docs[0].DataTo(&storedData)
 	require.NoError(t, err)
 
-	// FIX: Data is now retrieved as Native struct, no FromProto needed
+	// Assert: Check encrypted data matches
 	assert.Equal(t, originalEnvelope.EncryptedData, storedData.Envelope.EncryptedData)
+	// Assert: Check Recipient ID matches the string representation of the URN
+	assert.Equal(t, recipientURN.String(), storedData.Envelope.RecipientID)
 }
 
 func createPubsubResources(t *testing.T, ctx context.Context, client *pubsub.Client, projectID, topicID, subID string) {
